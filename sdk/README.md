@@ -1,3 +1,5 @@
+# SUPERSEDED — see docs/HOST-MIGRATION-PLAN.md (native Rust + adapter approach, no WASM)
+
 # TrafficMonitor Plugin SDK (C ABI → WASM → Rust host)
 
 This repository is the single source of truth for migrating the existing C++/MFC

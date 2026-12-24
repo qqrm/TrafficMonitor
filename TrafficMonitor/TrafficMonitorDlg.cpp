@@ -1561,33 +1561,48 @@ void CTrafficMonitorDlg::DoMonitorAcquisition()
     }
 #endif
 
-    //通知插件获取数据，以及向插件传递监控数据
-    CSingleLock plugin_lock(&theApp.m_plugins.GetCriticalSection(), TRUE);
-    for (const auto& plugin_info : theApp.m_plugins.GetPlugins())
+    //通知插件获取数据，以及向插件传递监控数据。
+    //不能在持有插件锁时无限等待：插件回调里可能向UI线程SendMessage，
+    //若此时UI线程正在等待插件锁（如热重载检查），会形成死锁。
+    //这里用TryEnterCriticalSection代替无限期的CSingleLock，拿不到锁就跳过本轮插件通知。
+    bool plugin_lock_acquired = (::TryEnterCriticalSection(theApp.m_plugins.GetCriticalSection()) != FALSE);
+    if (plugin_lock_acquired)
     {
-        if (plugin_info.plugin != nullptr)
+        for (const auto& plugin_info : theApp.m_plugins.GetPlugins())
         {
-            plugin_info.plugin->DataRequired();
-            ITMPlugin::MonitorInfo monitor_info;
-            monitor_info.up_speed = theApp.m_out_speed;
-            monitor_info.down_speed = theApp.m_in_speed;
-            monitor_info.cpu_usage = theApp.m_cpu_usage;
-            monitor_info.memory_usage = theApp.m_memory_usage;
-            monitor_info.gpu_usage = theApp.m_gpu_usage;
-            monitor_info.hdd_usage = theApp.m_hdd_usage;
-            monitor_info.cpu_temperature = theApp.m_cpu_temperature;
-            monitor_info.gpu_temperature = theApp.m_gpu_temperature;
-            monitor_info.hdd_temperature = theApp.m_hdd_temperature;
-            monitor_info.cpu_freq = theApp.m_cpu_freq;
-            monitor_info.main_board_temperature = theApp.m_main_board_temperature;
-            plugin_info.plugin->OnMonitorInfo(monitor_info);
+            if (plugin_info.plugin != nullptr)
+            {
+                plugin_info.plugin->DataRequired();
+                ITMPlugin::MonitorInfo monitor_info;
+                monitor_info.up_speed = theApp.m_out_speed;
+                monitor_info.down_speed = theApp.m_in_speed;
+                monitor_info.cpu_usage = theApp.m_cpu_usage;
+                monitor_info.memory_usage = theApp.m_memory_usage;
+                monitor_info.gpu_usage = theApp.m_gpu_usage;
+                monitor_info.hdd_usage = theApp.m_hdd_usage;
+                monitor_info.cpu_temperature = theApp.m_cpu_temperature;
+                monitor_info.gpu_temperature = theApp.m_gpu_temperature;
+                monitor_info.hdd_temperature = theApp.m_hdd_temperature;
+                monitor_info.cpu_freq = theApp.m_cpu_freq;
+                monitor_info.main_board_temperature = theApp.m_main_board_temperature;
+                plugin_info.plugin->OnMonitorInfo(monitor_info);
+            }
         }
+        ::LeaveCriticalSection(theApp.m_plugins.GetCriticalSection());
+    }
+    else if (theApp.m_debug_log)
+    {
+        CCommon::WriteLog(L"Plugin lock is busy, plugin notification of this round is skipped.", theApp.m_log_path.c_str());
     }
 
     m_monitor_time_cnt++;
 
-    //发送监控信息更新消息
-    SendMessage(WM_MONITOR_INFO_UPDATED);
+    //心跳日志：每5分钟写一次，用于在疑似挂死时从日志判断监控线程最后存活时间
+    if (m_monitor_time_cnt % GetMonitorTimerCount(300) == 0)
+        CCommon::WriteLog(CString(_T("Monitor thread heartbeat, cnt=")) + CCommon::IntToString(m_monitor_time_cnt), theApp.m_log_path.c_str());
+
+    //发送监控信息更新消息（异步PostMessage，避免UI线程繁忙时阻塞监控线程）
+    PostMessage(WM_MONITOR_INFO_UPDATED);
 }
 
 UINT CTrafficMonitorDlg::MonitorThreadCallback(LPVOID dwUser)

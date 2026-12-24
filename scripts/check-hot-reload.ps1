@@ -7,8 +7,14 @@ $pm = Get-Content (Join-Path $root 'TrafficMonitor\PluginManager.cpp') -Raw
 $dlg = Get-Content (Join-Path $root 'TrafficMonitor\TrafficMonitorDlg.cpp') -Raw
 $taskbarH = Get-Content (Join-Path $root 'TrafficMonitor\TaskBarDlg.h') -Raw
 
-# TOCTOU: detection and reload must be in one critical section
-if ($pm -notmatch 'bool CPluginManager::CheckAndReloadPlugins\(\)[\s\S]{0,400}CSingleLock lock\(&m_cs') {
+# TOCTOU: detection and reload must happen inside one held critical section.
+# Either a TryEnterCriticalSection loop paired with LeaveCriticalSection, or a
+# CSingleLock on m_cs; PluginFilesChanged and ReloadPlugins must run under it.
+$checkBody = [regex]::Match($pm, 'bool CPluginManager::CheckAndReloadPlugins\(\)[\s\S]*?\n\}').Value
+$holdsLock = (($checkBody -match 'TryEnterCriticalSection\(m_cs\)' -and $checkBody -match 'LeaveCriticalSection') `
+    -or ($checkBody -match 'CSingleLock lock\(&m_cs'))
+if (-not $checkBody -or -not $holdsLock `
+    -or $checkBody -notmatch 'PluginFilesChanged\(\)' -or $checkBody -notmatch 'ReloadPlugins\(\)') {
     Fail 'CheckAndReloadPlugins does not hold m_cs across detect+reload'
 }
 # Upper API version bound

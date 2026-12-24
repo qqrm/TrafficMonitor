@@ -541,20 +541,17 @@ void CPluginManager::ReloadPlugins()
     for (const auto& m : m_modules)
     {
         if (m.plugin_module)
+        {
+            CCommon::WriteLog((wstring(L"Unloading plugin: ") + m.file_path).c_str(), theApp.m_log_path.c_str());
             FreeLibrary(m.plugin_module);
+        }
     }
     m_modules.clear();
     m_plugins.clear();
     m_plguin_item_map.clear();
     m_all_display_items_with_plugins.clear();
 
-    //重新加载插件（LoadPlugins 会重建内部结构）
-    // temporarily unlock? LoadPlugins may trigger? keep lock
-    // But LoadPlugins calls UpdatePluginFileState at end.
-    // We need call LoadPlugins; it doesn't lock.
-    // However, LoadPlugins is not reentrant; fine.
-    // To avoid holding lock during plugin init callbacks? keep for safety.
-    // Actually LoadPlugins calls UpdatePluginFileState which doesn't lock (already locked) -> deadlock if it locks. We made UpdatePluginFileState not lock. Good.
+    //重新加载插件（LoadPlugins 会重建内部结构，且其内部不再获取m_cs）
     LoadPlugins();
 
     CCommon::WriteLog(L"Plugins reloaded automatically.", theApp.m_log_path.c_str());
@@ -562,12 +559,29 @@ void CPluginManager::ReloadPlugins()
 
 bool CPluginManager::CheckAndReloadPlugins()
 {
+    // 带超时地获取锁：监控线程持锁执行插件回调时，插件可能向本线程（UI）SendMessage，
+    // 若此处无限期等待会形成死锁（已在线上复现，见hang-20261204.dmp）。
+    // MFC的CCriticalSection::Lock(dwTimeout)会忽略超时，因此直接用TryEnterCriticalSection。
+    const DWORD timeout_ms = 500;
+    const DWORD start = GetTickCount();
+    while (::TryEnterCriticalSection(m_cs) == FALSE)
+    {
+        if (GetTickCount() - start >= timeout_ms)
+        {
+            CCommon::WriteLog(L"CheckAndReloadPlugins: plugin lock busy, reload postponed to next round.", theApp.m_log_path.c_str());
+            return false;
+        }
+        ::Sleep(20);
+    }
+    bool reloaded = false;
     // Hold the lock across detection and reload: CCriticalSection is
     // reentrant, so the nested locks in PluginFilesChanged/ReloadPlugins
     // are fine, but the file state cannot change between the two steps.
-    CSingleLock lock(&m_cs, TRUE);
-    if (!PluginFilesChanged())
-        return false;
-    ReloadPlugins();
-    return true;
+    if (PluginFilesChanged())
+    {
+        ReloadPlugins();
+        reloaded = true;
+    }
+    ::LeaveCriticalSection(m_cs);
+    return reloaded;
 }
